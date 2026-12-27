@@ -78,6 +78,16 @@ def _find_animation_pose_bone(armature, bone_name, is_deform_rig):
     if not is_deform_rig:
         return exact
 
+    # Prefer the exact deform bone before legacy prefix matches. Structural
+    # bones may share the source name with a suffixed deform bone, and an
+    # explicitly different source name must not override its existing alias.
+    if (
+        exact is not None
+        and exact.bone.get("rbx_is_deform_bone", False)
+        and exact.bone.get("rbx_source_name", exact.name) == bone_name
+    ):
+        return exact
+
     deform_matches = []
     for candidate in armature.pose.bones:
         source_name = candidate.bone.get("rbx_source_name", candidate.name)

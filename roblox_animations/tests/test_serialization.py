@@ -149,6 +149,78 @@ class TestAnimationSerialization(unittest.TestCase):
 
         self.assertEqual(resolved.name, "Torso.001")
 
+    def _create_prefix_collision_rig(self, names, source_names=True):
+        bpy.ops.object.add(type="ARMATURE", enter_editmode=True, location=(0, 0, 0))
+        rig = bpy.context.object
+        self.armature_obj = rig
+        for i, name in enumerate(names):
+            bone = rig.data.edit_bones.new(name)
+            bone.head = (i, 0, 0)
+            bone.tail = (i, 1, 0)
+            bone.use_deform = True
+            bone["rbx_is_deform_bone"] = True
+            if source_names:
+                bone["rbx_source_name"] = name
+        bpy.ops.object.mode_set(mode="OBJECT")
+        return rig
+
+    def test_deform_import_prefers_exact_deform_over_prefix(self):
+        names = ("FrontFoot1.L.001.L", "FrontFoot1.L.001.R", "FrontFoot1.R", "FrontFoot1.L")
+        for source_names in (True, False):
+            with self.subTest(source_names=source_names):
+                rig = self._create_prefix_collision_rig(names, source_names)
+                self.assertEqual(list(rig.pose.bones)[0].name, names[0])
+                self.assertEqual(requests._find_animation_pose_bone(rig, "FrontFoot1.L", True).name,
+                                 "FrontFoot1.L")
+                self.assertEqual(requests._find_animation_pose_bone(rig, "FrontFoot1.L", False).name,
+                                 "FrontFoot1.L")
+                self.assertIsNone(requests._find_animation_pose_bone(rig, "Missing", True))
+
+    def test_deform_import_preserves_exact_for_untagged_legacy_bones(self):
+        rig = self._create_prefix_collision_rig(("Foot.001", "Foot"), source_names=False)
+        for bone in rig.data.bones:
+            if "rbx_is_deform_bone" in bone:
+                del bone["rbx_is_deform_bone"]
+        self.assertEqual(requests._find_animation_pose_bone(rig, "Foot", True).name, "Foot")
+        self.assertIsNone(requests._find_animation_pose_bone(rig, "Missing", True))
+
+    def test_deform_import_keeps_explicit_alias_when_exact_is_another_source(self):
+        rig = self._create_prefix_collision_rig(("RenamedFoot", "Foot"))
+        rig.data.bones["RenamedFoot"]["rbx_source_name"] = "Foot"
+        rig.data.bones["Foot"]["rbx_source_name"] = "OtherFoot"
+        self.assertEqual(requests._find_animation_pose_bone(rig, "Foot", True).name, "RenamedFoot")
+
+    def test_deform_animation_import_keeps_prefix_tracks_separate(self):
+        names = ("FrontFoot1.L.001.L", "FrontFoot1.L.001.R", "FrontFoot1.R", "FrontFoot1.L")
+        rig = self._create_prefix_collision_rig(names)
+        swizzle = mathutils.Matrix.Diagonal((-1.0, 1.0, -1.0, 1.0))
+        shifts = {name: (i + 1) / 4 for i, name in enumerate(names)}
+
+        def state(multiplier):
+            return {
+                name: {
+                    "components": utils.mat_to_cf(swizzle @ mathutils.Matrix.Translation((delta * multiplier, 0, 0)) @ swizzle),
+                    "easingStyle": "Linear",
+                    "easingDirection": "Out",
+                }
+                for name, delta in shifts.items()
+            }
+
+        animation_data = {
+            "t": 1 / 30,
+            "is_deform_bone_rig": True,
+            "export_info": {"fps": 30, "deform_translation_scale_factor": 1.0},
+            "kfs": [{"t": 0, "kf": state(0)}, {"t": 1 / 30, "kf": state(1)}],
+        }
+        task_id = "deform-prefix-collision"
+        requests.execute_import_animation(task_id, animation_data, rig.name)
+        success, error = requests.pending_responses.pop(task_id)
+        self.assertTrue(success, error)
+        bpy.context.scene.frame_set(1)
+        for name, delta in shifts.items():
+            with self.subTest(name=name):
+                self.assertAlmostEqual(rig.pose.bones[name].matrix_basis.to_translation().x, delta, places=5)
+
     def test_deform_animation_import_preserves_combined_rotation_axes(self):
         bpy.ops.object.add(type="ARMATURE", enter_editmode=True, location=(0, 0, 0))
         armature_obj = bpy.context.object
